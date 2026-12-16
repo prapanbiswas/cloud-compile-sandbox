@@ -279,6 +279,7 @@ const toBase64 = text => {
 };
 const fromBase64 = text => new TextDecoder().decode(Uint8Array.from(atob(text.replace(/\s/g, '')), c => c.charCodeAt(0)));
 
+let lastBuildId = null;
 async function runCompilationPipeline() {
     const user = document.getElementById('ghUser').value.trim();
     const repo = document.getElementById('ghRepo').value.trim();
@@ -398,9 +399,10 @@ async function runCompilationPipeline() {
 
         if(!compilationSuccess) throw new Error("Compilation failed. See the log above.");
 
-        term.log("\nSuccess! Firmware is on the build-output branch.", 'success');
+        term.log("\nSuccess! Tap Download Firmware.", 'success');
         document.getElementById('statusTxt').textContent = "Finished";
         document.getElementById('statusDot').style.backgroundColor = "var(--success)";
+        if (fresh) lastBuildId = requestId.replace(/[^A-Za-z0-9-]/g, '');
         document.getElementById('btnDownloadBundle').disabled = !fresh;
 
     } catch(e) {
@@ -412,24 +414,39 @@ async function runCompilationPipeline() {
     }
 }
 
-async function fetchFirmwareBundleArchive() {
+async function downloadFirmware() {
     const user = document.getElementById('ghUser').value.trim();
     const repo = document.getElementById('ghRepo').value.trim();
-    term.log("Requesting auto-compressed branch zipball payload download allocations...", 'info');
+    const pat = document.getElementById('ghPat').value.trim();
+    const base = `https://api.github.com/repos/${user}/${repo}/contents`;
+    const get = (url, accept) => fetch(url, { headers: { Authorization: `Bearer ${pat}`, Accept: accept }, cache: 'no-store' });
     try {
-        const downloadUrl = `https://github.com/${user}/${repo}/archive/refs/heads/build-output.zip`;
-        term.log("Bypassing CORS filters via direct browser download channel...", 'info');
-        const tempAnchor = document.createElement('a');
-        tempAnchor.href = downloadUrl;
-        tempAnchor.download = `${repo}-firmware.zip`; 
-        document.body.appendChild(tempAnchor);
-        tempAnchor.click();
-        tempAnchor.remove();
-        term.log("Download sequence successfully handed off to mobile browser engine!", 'success');
-    } catch(e) {
-        term.log(`Archive download error encountered: ${e.message}`, 'error');
+        if (!lastBuildId) throw new Error('Compile first.');
+        const list = await get(`${base}?ref=build-output&t=${Date.now()}`, 'application/vnd.github+json');
+        if (!list.ok) throw new Error(`Could not read the build-output branch (${list.status}).`);
+        const file = (await list.json()).find(f => f.name.startsWith(`firmware-${lastBuildId}.`));
+        if (!file) throw new Error('No firmware file was published for this build. Check the log above.');
+        const res = await get(`${base}/${encodeURIComponent(file.name)}?ref=build-output`, 'application/vnd.github.raw+json');
+        if (!res.ok) throw new Error(`Download failed (${res.status}).`);
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(await res.blob());
+        link.download = file.name;                        // different for every build
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        term.log(`Downloaded ${file.name}`, 'success');
+    } catch (e) {
+        term.log(`Download error: ${e.message}`, 'error');
     }
 }
 
+// The button used to fetch a ZIP; relabel it for the single firmware file.
+(() => {
+    const button = document.getElementById('btnDownloadBundle');
+    const label = [...button.childNodes].reverse().find(n => n.nodeType === 3 && n.nodeValue.trim());
+    if (label) label.nodeValue = ' Download Firmware';
+})();
+
 document.getElementById('btnCompile').addEventListener('click', runCompilationPipeline);
-document.getElementById('btnDownloadBundle').addEventListener('click', fetchFirmwareBundleArchive);
+document.getElementById('btnDownloadBundle').addEventListener('click', downloadFirmware);
