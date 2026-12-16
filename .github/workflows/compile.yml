@@ -41,7 +41,7 @@ jobs:
         python-version: '3.12'
 
     - name: Install PlatformIO
-      run: pip install -U platformio
+      run: pip install -U platformio esptool
 
     - name: Write project files
       env:
@@ -66,18 +66,40 @@ jobs:
         mkdir -p out
         cp compilation.log platformio.ini out/ 2>/dev/null || true
         printf '%s' "$REQUEST_ID" > out/request_id.txt
-        for dir in .pio/build/*/; do
-          for f in firmware.bin firmware.hex bootloader.bin partitions.bin; do
-            if [ -f "$dir$f" ]; then cp "$dir$f" out/; fi
-          done
-        done
-        if [ -f out/partitions.bin ]; then
+        ID=$(printf '%s' "$REQUEST_ID" | tr -cd 'A-Za-z0-9-')
+        BUILD=$(ls -d .pio/build/*/ 2>/dev/null | head -n 1 || true)
+        note() { echo "[firmware] $1" | tee -a out/compilation.log; }
+
+        if [ -z "$BUILD" ]; then
+          note "No build output found."
+        elif [ -f "${BUILD}firmware.hex" ]; then
+          cp "${BUILD}firmware.hex" "out/firmware-$ID.hex"
+          note "Ready: firmware-$ID.hex (AVR board, upload with your usual AVR tool)."
+        elif [ -f "${BUILD}firmware.bin" ]; then
+          BOARD=$(sed -n 's/^[[:space:]]*board[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' platformio.ini | head -n 1)
+          # Find the chip so we know where the bootloader goes.
+          CHIP=$(pio boards --json-output "$BOARD" 2>/dev/null | BOARD="$BOARD" python -c "import os,sys,json; print(next((b.get('build',{}).get('mcu','') for b in json.load(sys.stdin) if b.get('id')==os.environ['BOARD']), ''))" 2>/dev/null || true)
+          [ -z "$CHIP" ] && [ "$BOARD" = "esp32dev" ] && CHIP=esp32
+          case "$CHIP" in
+            esp32|esp32s2) BOOT_OFFSET=0x1000 ;;
+            esp32s3|esp32c3|esp32c6) BOOT_OFFSET=0x0 ;;
+            *) BOOT_OFFSET="" ;;
+          esac
           BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin -print -quit)
-          if [ -n "$BOOT_APP0" ]; then cp "$BOOT_APP0" out/; fi
-        fi
-        # Offsets for the classic ESP32 (esp32dev). Other ESP32 variants differ.
-        if grep -Eq '^\s*board\s*=\s*esp32dev\s*$' platformio.ini && [ -f out/firmware.bin ]; then
-          printf '0x1000  bootloader.bin\n0x8000  partitions.bin\n0xe000  boot_app0.bin\n0x10000 firmware.bin\n' > out/flash_offsets.txt
+          if [ -n "$BOOT_OFFSET" ] && [ -f "${BUILD}bootloader.bin" ] && [ -f "${BUILD}partitions.bin" ] && [ -n "$BOOT_APP0" ]; then
+            if python -m esptool --chip "$CHIP" merge_bin -o "out/firmware-$ID.bin" \
+                 "$BOOT_OFFSET" "${BUILD}bootloader.bin" 0x8000 "${BUILD}partitions.bin" \
+                 0xe000 "$BOOT_APP0" 0x10000 "${BUILD}firmware.bin"; then
+              note "Ready: firmware-$ID.bin ($CHIP). One file: flash it at address 0x0."
+            else
+              note "Could not merge the files into one firmware."
+            fi
+          else
+            cp "${BUILD}firmware.bin" "out/firmware-$ID.bin"
+            note "Chip '$CHIP' is not supported for merging. firmware-$ID.bin is the app only: flash it at 0x10000 on a board that already has a bootloader."
+          fi
+        else
+          note "No firmware file was produced."
         fi
 
     - uses: actions/upload-artifact@v4
