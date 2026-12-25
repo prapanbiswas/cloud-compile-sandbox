@@ -66,7 +66,14 @@ def run_pio(log):
 
 def main():
     auto_fix = os.environ.get("AUTO_FIX", "true") == "true"
-    with open("library-map.json", encoding="utf-8") as f:
+    try:
+        with open("platformio.ini", encoding="utf-8") as f:
+            # custom_auto_fix = false in platformio.ini turns the library auto-fix off.
+            if re.search(r"^\s*custom_auto_fix\s*=\s*(false|0|no|off)\b", f.read(), re.I | re.M):
+                auto_fix = False
+    except OSError:
+        pass
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "library-map.json"), encoding="utf-8") as f:
         curated = json.load(f)
     tried = set()
     with open("compilation.log", "w", encoding="utf-8") as log:

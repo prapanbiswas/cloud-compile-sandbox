@@ -1,63 +1,21 @@
-// Default backup script template if local storage is clean
+// Cloud Compile Sandbox: web app logic. Library detection lives in libs.js.
+'use strict';
+
+// Where the code goes. The branch must already exist; this app never creates branches.
+const BUILD_BRANCH = 'build';
+const JOB_DIR = 'job';
+const FILE_INI = `${JOB_DIR}/platformio.ini`;
+const FILE_CODE = `${JOB_DIR}/src/main.cpp`;
+const WORKFLOW_FILE = 'compile.yml';
+const WORKFLOW_REF = 'main';
+
+const CODE_KEY = 'cloud_ide_backup_code';
+const INI_KEY = 'cloud_ide_custom_ini';
+
 const defaultCodeTemplate = `#include <Arduino.h>\n\n#define LED_PIN 2\n\nvoid setup() {\n    pinMode(LED_PIN, OUTPUT);\n    Serial.begin(115200);\n}\n\nvoid loop() {\n    digitalWrite(LED_PIN, HIGH);\n    delay(1000);\n    digitalWrite(LED_PIN, LOW);\n    delay(1000);\n}`;
 
-// Fixed / Added: Automatic Local Storage Backup Engine
-let ready;
-window.addEventListener('DOMContentLoaded', () => {
-    const editor = document.getElementById('codeEditor');
-
-    // Restore script workspace
-    const savedCode = localStorage.getItem('cloud_ide_backup_code');
-    editor.value = savedCode ? savedCode : defaultCodeTemplate;
-
-    // Restore configuration fields
-    if(localStorage.getItem('cloud_ide_user')) document.getElementById('ghUser').value = localStorage.getItem('cloud_ide_user');
-    if(localStorage.getItem('cloud_ide_repo')) document.getElementById('ghRepo').value = localStorage.getItem('cloud_ide_repo');
-    if(localStorage.getItem('cloud_ide_pat')) document.getElementById('ghPat').value = localStorage.getItem('cloud_ide_pat');
-
-    // Hook instant backup listener
-    editor.addEventListener('input', () => {
-        localStorage.setItem('cloud_ide_backup_code', editor.value);
-    });
-
-    ready = initLibraryManager();
-
-    // Keep track of settings adjustments dynamically
-    document.getElementById('ghUser').addEventListener('input', (e) => localStorage.setItem('cloud_ide_user', e.target.value.trim()));
-    document.getElementById('ghRepo').addEventListener('input', (e) => localStorage.setItem('cloud_ide_repo', e.target.value.trim()));
-    document.getElementById('ghPat').addEventListener('input', (e) => localStorage.setItem('cloud_ide_pat', e.target.value.trim()));
-});
-
-// UI Navigation Bindings
-function changeView(view) {
-    if(view === 'editor') {
-        document.body.classList.remove('show-execution');
-        document.getElementById('displayViewTitle').textContent = "Editor";
-    } else {
-        document.body.classList.add('show-execution');
-        document.getElementById('displayViewTitle').textContent = "Execution Deck";
-    }
-}
-
-const term = {
-    log: (msg, type = 'info') => {
-        const logEl = document.getElementById('termLog');
-        const span = document.createElement('span');
-        span.className = `log-${type}`;
-        span.textContent = `${msg}\n`;
-        logEl.appendChild(span);
-        logEl.scrollTop = logEl.scrollHeight;
-    },
-    clear: () => { document.getElementById('termLog').innerHTML = ''; }
-};
-
-document.getElementById('btnOpenDrawer').addEventListener('click', () => document.body.classList.add('drawer-open'));
-document.getElementById('btnCloseDrawer').addEventListener('click', () => document.body.classList.remove('drawer-open'));
-document.getElementById('drawerOverlay').addEventListener('click', () => document.body.classList.remove('drawer-open'));
-document.getElementById('btnReturnEditor').addEventListener('click', () => changeView('editor'));
-
-/* ---------- Library manager ---------- */
 const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const store = {
     get(key, fallback) { try { const v = localStorage.getItem(key); return v === null ? fallback : v; } catch { return fallback; } },
     set(key, value) { try { localStorage.setItem(key, value); } catch { /* storage unavailable */ } },
@@ -65,12 +23,102 @@ const store = {
     json(key, fallback) { try { return JSON.parse(this.get(key, '')) || fallback; } catch { return fallback; } }
 };
 
+/* ---------- Line numbers and counters ---------- */
+// The gutter is a separate element that is moved with the textarea's scroll position.
+// Text is never wrapped, so one number always lines up with one line.
+function attachEditor(textarea, gutter, statsEl) {
+    const inner = document.createElement('div');
+    inner.className = 'gutter-inner';
+    gutter.append(inner);
+    let lines = 0, digits = 0, frame = 0;
+    const follow = () => { frame = 0; inner.style.transform = `translateY(${-textarea.scrollTop}px)`; };
+    textarea.addEventListener('scroll', () => { if (!frame) frame = requestAnimationFrame(follow); }, { passive: true });
+    function update() {
+        const text = textarea.value;
+        let n = 1;
+        for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) n++;
+        if (n !== lines) {                                  // typing a letter changes nothing here
+            if (lines > 0 && n > lines && n - lines <= 200) {
+                // A few new lines: add only the new numbers instead of rebuilding all of them.
+                let extra = '';
+                for (let i = lines + 1; i <= n; i++) extra += '\n' + i;
+                inner.firstChild.appendData(extra);
+            } else {
+                const numbers = new Array(n);
+                for (let i = 0; i < n; i++) numbers[i] = i + 1;
+                inner.textContent = numbers.join('\n');
+            }
+            lines = n;
+            if (String(n).length !== digits) {
+                digits = String(n).length;
+                gutter.style.width = `calc(${Math.max(digits, 2)}ch + 15px)`;
+            }
+        }
+        statsEl.textContent = `${n.toLocaleString()} line${n === 1 ? '' : 's'} · ${text.length.toLocaleString()} characters`;
+        follow();
+    }
+    return { update };
+}
+const codeView = attachEditor($('codeEditor'), $('codeGutter'), $('codeStats'));
+const iniView = attachEditor($('iniEditor'), $('iniGutter'), $('iniStats'));
+
+/* ---------- Draft saving ---------- */
+// Saved shortly after you stop typing, so very long files stay smooth.
+let saveTimer = null;
+function saveNow() {
+    clearTimeout(saveTimer); saveTimer = null;
+    const code = $('codeEditor').value;
+    if (code === '') store.del(CODE_KEY); else store.set(CODE_KEY, code);
+    if (customIni === null || customIni === '') store.del(INI_KEY); else store.set(INI_KEY, customIni);
+}
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 300); }
+window.addEventListener('pagehide', () => { if (saveTimer) saveNow(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && saveTimer) saveNow(); });
+
+// Restore the draft
+{
+    const saved = store.get(CODE_KEY, null);
+    $('codeEditor').value = saved ? saved : defaultCodeTemplate;
+    codeView.update();
+    for (const [key, id] of [['cloud_ide_user', 'ghUser'], ['cloud_ide_repo', 'ghRepo'], ['cloud_ide_pat', 'ghPat']]) {
+        const v = store.get(key, ''); if (v) $(id).value = v;
+        $(id).addEventListener('input', e => store.set(key, e.target.value.trim()));
+    }
+}
+
+/* ---------- Navigation and log ---------- */
+function changeView(view) {
+    document.body.classList.toggle('show-execution', view !== 'editor');
+    $('displayViewTitle').textContent = view === 'editor' ? 'Editor' : 'Execution Deck';
+}
+
+const term = {
+    log(msg, type = 'info') {
+        const logEl = $('termLog');
+        const stamp = document.createElement('span');
+        stamp.className = 'log-time';
+        stamp.textContent = new Date().toLocaleTimeString([], { hour12: false }) + '  ';
+        const span = document.createElement('span');
+        span.className = `log-${type}`;
+        span.textContent = `${msg}\n`;
+        logEl.append(stamp, span);
+        logEl.scrollTop = logEl.scrollHeight;
+    },
+    clear() { $('termLog').replaceChildren(); }
+};
+
+$('btnOpenDrawer').addEventListener('click', () => document.body.classList.add('drawer-open'));
+$('btnCloseDrawer').addEventListener('click', () => document.body.classList.remove('drawer-open'));
+$('drawerOverlay').addEventListener('click', () => document.body.classList.remove('drawer-open'));
+$('btnReturnEditor').addEventListener('click', () => changeView('editor'));
+
+/* ---------- Library manager ---------- */
 let curated = {};
 const cache = new Map();                                   // "platform|header" -> lookup result
 let detected = [];                                         // results for the current code
 let manual = store.json('cloud_ide_manual_libs', []);      // lines added by the user
 let choices = store.json('cloud_ide_lib_choices', {});     // header -> chosen line, "" = skip
-let customIni = store.get('cloud_ide_custom_ini', null);   // non-null once edited by hand
+let customIni = store.get(INI_KEY, null);   // non-null once edited by hand
 let scanId = 0, scanPromise = Promise.resolve(), scanTimer;
 
 const board = () => $('boardType').value;
@@ -94,7 +142,9 @@ const currentIni = () => customIni !== null ? customIni : autoIni();
 const needsReview = d => !chosenLine(d) && !Object.prototype.hasOwnProperty.call(choices, d.header);
 
 function refresh() {
-    $('iniEditor').value = currentIni();
+    const text = currentIni();
+    if ($('iniEditor').value !== text) $('iniEditor').value = text;
+    iniView.update();
     $('btnResetIni').hidden = customIni === null;
     $('iniState').textContent = customIni === null
         ? 'Automatic: follows your code and library list. Edit below to take control.'
@@ -244,6 +294,8 @@ async function initLibraryManager() {
         document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === tab.dataset.pane));
     }));
     $('codeEditor').addEventListener('input', () => {
+        codeView.update();
+        saveSoon();
         clearTimeout(scanTimer);
         scanTimer = setTimeout(() => { scanTimer = null; startScan(); }, 900);
     });
@@ -257,177 +309,309 @@ async function initLibraryManager() {
         e.preventDefault(); addManual($('manualInput').value); $('manualInput').value = '';
     });
     $('iniEditor').addEventListener('input', () => {
-        customIni = $('iniEditor').value;
-        store.set('cloud_ide_custom_ini', customIni);
-        const caret = [$('iniEditor').selectionStart, $('iniEditor').selectionEnd];
+        customIni = $('iniEditor').value;     // an empty string is allowed while you retype it
+        saveSoon();
         refresh();
-        $('iniEditor').setSelectionRange(...caret);
     });
     $('btnResetIni').addEventListener('click', () => {
         if (!confirm('Discard your platformio.ini edits and regenerate it?')) return;
-        customIni = null; store.del('cloud_ide_custom_ini'); refresh();
+        customIni = null; store.del(INI_KEY); refresh();
     });
     renderManual();
     try { curated = await (await fetch('library-map.json')).json(); } catch { /* registry search still works */ }
     await startScan();
 }
 
+
+/* ---------- Clear ---------- */
+$('btnClear').addEventListener('click', () => {
+    if (!confirm('Clear the code, your platformio.ini edits and your added libraries, here and in the saved draft in this browser?\n\n' +
+                 'Your token, repository details and the files already on the "build" branch are not touched.')) return;
+    clearTimeout(scanTimer); scanTimer = null;
+    $('codeEditor').value = '';
+    codeView.update();
+    customIni = null; manual = []; choices = {};
+    store.del(CODE_KEY); store.del(INI_KEY); store.del('cloud_ide_manual_libs'); store.del('cloud_ide_lib_choices');
+    renderManual();
+    startScan();
+});
+
+/* ---------- Compile button states ---------- */
+const BUTTON_TEXT = { idle: 'Compile', committing: 'Committing…', triggering: 'Triggering…',
+                      compiling: 'Compiling…', done: 'Done ✓', failed: 'Failed' };
+let idleTimer = null;
+function setState(state) {
+    const button = $('btnCompile');
+    button.dataset.state = state;
+    button.textContent = BUTTON_TEXT[state];
+    button.disabled = ['committing', 'triggering', 'compiling'].includes(state);
+    clearTimeout(idleTimer);
+    if (state === 'done' || state === 'failed') idleTimer = setTimeout(() => setState('idle'), 6000);
+}
+function setStatus(text, color) {
+    $('statusTxt').textContent = text;
+    $('statusDot').style.backgroundColor = `var(--${color})`;
+}
+
+/* ---------- GitHub API ---------- */
 const toBase64 = text => {
+    const bytes = new TextEncoder().encode(text);
     let binary = '';
-    for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(binary);
 };
 const fromBase64 = text => new TextDecoder().decode(Uint8Array.from(atob(text.replace(/\s/g, '')), c => c.charCodeAt(0)));
 
-let lastBuildId = null;
-async function runCompilationPipeline() {
-    const user = document.getElementById('ghUser').value.trim();
-    const repo = document.getElementById('ghRepo').value.trim();
-    const pat = document.getElementById('ghPat').value.trim();
-    const code = document.getElementById('codeEditor').value;
+// The id GitHub gives a file: sha1 of "blob <size>\0<bytes>". Lets us compare without downloading.
+async function blobSha(text) {
+    const body = new TextEncoder().encode(text);
+    const head = new TextEncoder().encode(`blob ${body.length}\0`);
+    const all = new Uint8Array(head.length + body.length);
+    all.set(head); all.set(body, head.length);
+    const digest = await crypto.subtle.digest('SHA-1', all);
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
 
+async function apiError(res, action) {
+    let msg = '';
+    try { msg = (await res.json()).message || ''; } catch { /* no JSON body */ }
+    const detail = msg ? ` GitHub said: "${msg}"` : '';
+    if (res.status === 401) return `${action}: GitHub rejected the token (401). It may be wrong or expired.${detail}`;
+    if (res.status === 403 || res.status === 429) {
+        if (res.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(msg)) {
+            const reset = Number(res.headers.get('x-ratelimit-reset'));
+            const when = reset ? new Date(reset * 1000).toLocaleTimeString() : 'a few minutes';
+            return `${action}: GitHub rate limit reached. Try again after ${when}.${detail}`;
+        }
+        if (/not accessible|permission/i.test(msg)) {
+            return `${action}: the token cannot write files. In the token settings, set Contents to "Read and write" for this repository.${detail}`;
+        }
+        return `${action}: forbidden (403).${detail}`;
+    }
+    if (res.status === 404) return `${action}: not found (404). Check the username and repository name, that the "${BUILD_BRANCH}" branch exists, and that the token can access this repository.${detail}`;
+    if (res.status === 422) return `${action}: GitHub refused the request (422).${detail}`;
+    return `${action}: GitHub error ${res.status}.${detail}`;
+}
+
+function makeApi(user, repo, pat) {
+    const base = `https://api.github.com/repos/${encodeURIComponent(user)}/${encodeURIComponent(repo)}`;
+    async function call(path, init = {}, waited = false) {
+        const res = await fetch(base + path, {
+            cache: 'no-store', ...init,
+            headers: { Authorization: `Bearer ${pat}`, Accept: 'application/vnd.github+json', ...(init.headers || {}) }
+        });
+        const wait = Number(res.headers.get('retry-after'));
+        if ((res.status === 403 || res.status === 429) && !waited && wait > 0 && wait <= 60) {
+            term.log(`GitHub asked us to slow down. Waiting ${wait}s…`, 'warn');
+            await sleep(wait * 1000);
+            return call(path, init, true);
+        }
+        return res;
+    }
+
+    // null when the file does not exist yet
+    async function getFile(path) {
+        const res = await call(`/contents/${path}?ref=${encodeURIComponent(BUILD_BRANCH)}&t=${Date.now()}`);
+        if (res.status === 404) return null;
+        if (!res.ok) throw new Error(await apiError(res, `Reading ${path}`));
+        const data = await res.json();
+        return { sha: data.sha, content: data.encoding === 'base64' ? data.content : null };
+    }
+
+    async function checkBranch() {
+        const res = await call(`/branches/${encodeURIComponent(BUILD_BRANCH)}`);
+        if (res.status === 404) {
+            let msg = ''; try { msg = (await res.json()).message || ''; } catch { /* ignore */ }
+            if (/branch/i.test(msg)) throw new Error(`The "${BUILD_BRANCH}" branch does not exist. Create it once on GitHub (see the setup steps). This app never creates branches.`);
+        }
+        if (!res.ok) throw new Error(await apiError(res, `Checking the "${BUILD_BRANCH}" branch`));
+    }
+
+    // Create or update one file. Returns 'created', 'updated' or 'unchanged'.
+    async function putFile(path, text, buildId) {
+        let local = null;
+        try { local = await blobSha(text); } catch { /* not a secure page: compare contents instead */ }
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const remote = await getFile(path);
+            if (remote) {
+                const same = local ? remote.sha === local : remote.content !== null && fromBase64(remote.content) === text;
+                if (same) return 'unchanged';
+            }
+            const body = { message: `Build ${buildId}: ${path}`, content: toBase64(text), branch: BUILD_BRANCH };
+            if (remote) body.sha = remote.sha;
+            const res = await call(`/contents/${path}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            if (res.ok) return remote ? 'updated' : 'created';
+            if ((res.status === 409 || res.status === 422) && attempt === 0) { await sleep(800); continue; }   // stale sha: fetch it again
+            throw new Error(await apiError(res, `Writing ${path}`));
+        }
+    }
+
+    // Wait until the new content can be read back from the branch.
+    async function waitVisible(path, text) {
+        let local = null;
+        try { local = await blobSha(text); } catch { /* compare contents */ }
+        for (let i = 0; i < 10; i++) {
+            const remote = await getFile(path);
+            if (remote && (local ? remote.sha === local : remote.content !== null && fromBase64(remote.content) === text)) return true;
+            await sleep(1000);
+        }
+        return false;
+    }
+
+    return { call, getFile, putFile, waitVisible, checkBranch };
+}
+
+/* ---------- Compile ---------- */
+// Sets customIni's flag for the auto-fix switch in the settings panel.
+function withAutoFix(ini) {
+    if ($('autoFix').checked || /^\s*custom_auto_fix\s*=/m.test(ini)) return ini;
+    const lines = ini.split('\n');
+    const at = lines.findIndex(l => /^\s*\[env:/.test(l));
+    lines.splice(at === -1 ? lines.length : at + 1, 0, 'custom_auto_fix = false');
+    return lines.join('\n');
+}
+
+let lastBuildId = null, running = false;
+async function runCompilationPipeline() {
+    if (running) return;
+    const user = $('ghUser').value.trim(), repo = $('ghRepo').value.trim(), pat = $('ghPat').value.trim();
     if (!user || !repo || !pat) {
-        alert("Credentials missing! Slide open the configuration panel and provide valid repository authorization options.");
+        alert('Credentials missing! Open the menu and enter your GitHub username, repository and token.');
         document.body.classList.add('drawer-open');
         return;
     }
+    const code = $('codeEditor').value;
+    if (!code.trim()) { alert('The code editor is empty.'); return; }
 
-    const compileBtn = document.getElementById('btnCompile');
-    compileBtn.disabled = true;
-    // Finish any pending lookups so the build uses an up-to-date file.
-    compileBtn.textContent = 'Checking…';
-    await ready;
-    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; startScan(); }
-    let pending;
-    do { pending = scanPromise; await pending; } while (pending !== scanPromise);
-    compileBtn.textContent = 'Compile';
-
-    if (customIni === null && detected.some(needsReview) &&
-        !confirm('Some headers have no chosen library. Compile anyway?\n\nCancel to review them.')) {
-        compileBtn.disabled = false;
-        document.querySelector('[data-pane="paneLibs"]').click();
-        return;
-    }
-
-    const ini = currentIni();
-    const requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-    const inputs = {
-        code_b64: toBase64(code), ini_b64: toBase64(ini),
-        request_id: requestId, auto_fix: String(document.getElementById('autoFix').checked)
-    };
-    if (JSON.stringify(inputs).length > 65000) {
-        compileBtn.disabled = false;
-        alert('This sketch is too large to send through a GitHub workflow input (limit is about 65,000 characters after encoding).');
-        return;
-    }
-
-    document.getElementById('btnDownloadBundle').disabled = true;
-    changeView('execution');
-    term.clear();
-
-    document.getElementById('statusTxt').textContent = "Compiling...";
-    document.getElementById('statusDot').style.backgroundColor = "var(--warning)";
-    term.log("platformio.ini being sent:\n" + ini, 'info');
-    term.log("Sending request to GitHub Actions...", 'info');
-
-    const headers = {
-        "Authorization": `Bearer ${pat}`,
-        "Accept": "application/vnd.github.v3+json",
-        "Content-Type": "application/json"
-    };
-
+    running = true;
+    setState('committing');
     try {
-        const dispatch = await fetch(`https://api.github.com/repos/${user}/${repo}/actions/workflows/compile.yml/dispatches`, {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify({ ref: "main", inputs })
+        // Finish any pending lookups so the build uses an up-to-date file.
+        await ready;
+        if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; startScan(); }
+        let pending;
+        do { pending = scanPromise; await pending; } while (pending !== scanPromise);
+
+        if (customIni === null && detected.some(needsReview) &&
+            !confirm('Some headers have no chosen library. Compile anyway?\n\nCancel to review them.')) {
+            setState('idle');
+            document.querySelector('[data-pane="paneLibs"]').click();
+            return;
+        }
+        if (!currentIni().trim()) { alert('platformio.ini is empty. Fix it or tap Reset to automatic.'); setState('idle'); return; }
+        const ini = withAutoFix(currentIni());
+        saveNow();
+
+        const buildId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+        const api = makeApi(user, repo, pat);
+        $('btnDownloadBundle').disabled = true;
+        changeView('execution');
+        term.clear();
+        setStatus('Committing', 'warning');
+        term.log(`Build ${buildId}`, 'info');
+        term.log(`Code: ${codeStatsText()}`, 'info');
+        term.log('platformio.ini being sent:\n' + ini, 'info');
+
+        term.log(`Checking branch "${BUILD_BRANCH}"…`, 'info');
+        await api.checkBranch();
+
+        let changed = false;
+        for (const [path, text] of [[FILE_INI, ini], [FILE_CODE, code]]) {
+            term.log(`Writing ${path}…`, 'info');
+            const result = await api.putFile(path, text, buildId);
+            changed = changed || result !== 'unchanged';
+            term.log(result === 'unchanged' ? `${path}: identical to what is already there, no commit needed.` : `${path}: ${result}.`, result === 'unchanged' ? 'info' : 'success');
+        }
+        if (changed) {
+            term.log('Waiting until GitHub shows the new files…', 'info');
+            const seen = (await api.waitVisible(FILE_INI, ini)) && (await api.waitVisible(FILE_CODE, code));
+            if (!seen) term.log('The new files were not visible yet after 10 seconds. Continuing anyway.', 'warn');
+            await sleep(1500);
+        }
+
+        setState('triggering');
+        setStatus('Triggering', 'warning');
+        term.log('Starting the workflow…', 'info');
+        const dispatch = await api.call(`/actions/workflows/${WORKFLOW_FILE}/dispatches`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ref: WORKFLOW_REF, inputs: { branch: BUILD_BRANCH, build_id: buildId } })
         });
+        if (!dispatch.ok) {
+            let message = await apiError(dispatch, 'Starting the workflow');
+            if (dispatch.status === 422 || dispatch.status === 404) message += ' Check that the newest compile.yml is on the main branch.';
+            throw new Error(message);
+        }
 
-        if (!dispatch.ok) throw new Error(`Server execution dispatch rejected with code status: ${dispatch.status}`);
-
-        term.log("Workflow triggered successfully. Synchronizing tracker steps...", 'info');
-        await new Promise(r => setTimeout(r, 4000));
-
+        setState('compiling');
+        setStatus('Compiling', 'warning');
+        term.log('Workflow started. Looking for the run…', 'info');
+        await sleep(3000);
         let runId = null;
-        for (let i = 0; i < 20; i++) {
-            const res = await fetch(`https://api.github.com/repos/${user}/${repo}/actions/workflows/compile.yml/runs?event=workflow_dispatch&per_page=20`, { headers, cache: 'no-store' });
-            if (!res.ok) throw new Error(`Could not list workflow runs: ${res.status}`);
-            const data = await res.json();
-            const run = (data.workflow_runs || []).find(r => (r.display_title || '').includes(requestId));
-            if (run) { runId = run.id; break; }
-            await new Promise(r => setTimeout(r, 3000));
+        for (let i = 0; i < 20 && !runId; i++) {
+            const res = await api.call(`/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=20`);
+            if (!res.ok) throw new Error(await apiError(res, 'Listing workflow runs'));
+            const run = ((await res.json()).workflow_runs || []).find(r => (r.display_title || '').includes(buildId));
+            if (run) runId = run.id; else await sleep(3000);
+        }
+        if (!runId) throw new Error('Could not find the workflow run. Check the Actions tab and that the newest compile.yml is on main.');
+        term.log(`Run #${runId}: https://github.com/${user}/${repo}/actions/runs/${runId}`, 'info');
+
+        let success = false, lastStatus = '';
+        for (;;) {
+            const res = await api.call(`/actions/runs/${runId}`);
+            if (!res.ok) throw new Error(await apiError(res, 'Reading run status'));
+            const run = await res.json();
+            if (run.status !== lastStatus) { lastStatus = run.status; term.log(`Build status: ${run.status}`, 'info'); }
+            if (run.status === 'completed') { success = run.conclusion === 'success'; break; }
+            await sleep(5000);
         }
 
-        if(!runId) throw new Error("Could not find the workflow run. Check that the updated compile.yml is on the main branch.");
-        term.log(`Linked live continuous runner container tracker ID: #${runId}`, 'info');
-
-        let compilationSuccess = false;
-        while(true) {
-            const statusCheck = await fetch(`https://api.github.com/repos/${user}/${repo}/actions/runs/${runId}`, { headers, cache: 'no-store' });
-            if (!statusCheck.ok) throw new Error(`Could not read run status: ${statusCheck.status}`);
-            const runData = await statusCheck.json();
-            term.log(`Container Build Engine Status: [${runData.status.toUpperCase()}]`, 'info');
-            if(runData.status === 'completed') {
-                compilationSuccess = (runData.conclusion === 'success');
-                break;
-            }
-            await new Promise(r => setTimeout(r, 5000));
-        }
-
-        // Only show files that belong to this run, never leftovers from an earlier one.
+        // Only trust files that belong to this build, never leftovers from an earlier one.
         const readOutput = async name => {
-            const res = await fetch(`https://api.github.com/repos/${user}/${repo}/contents/${name}?ref=build-output&t=${requestId}`, { headers, cache: 'no-store' });
+            const res = await api.call(`/contents/${name}?ref=build-output&t=${buildId}`);
             return res.ok ? fromBase64((await res.json()).content) : null;
         };
-        const fresh = ((await readOutput('request_id.txt')) || '').trim() === requestId;
+        const fresh = ((await readOutput('request_id.txt')) || '').trim() === buildId;
         if (fresh) {
             const log = await readOutput('compilation.log');
-            if (log) {
-                term.log("\n--- Compiler log ---", 'info');
-                term.log(log, 'info');
-            }
+            if (log) { term.log('\n--- Compiler log ---', 'info'); term.log(log, 'info'); }
             const finalIni = await readOutput('platformio.ini');
             if (finalIni && finalIni.trim() !== ini.trim()) {
-                term.log("\nAuto-fix changed platformio.ini:\n" + finalIni, 'warn');
-                if (compilationSuccess && confirm('Auto-fix added libraries and the build passed. Use this platformio.ini from now on?')) {
-                    customIni = finalIni; store.set('cloud_ide_custom_ini', finalIni); refresh();
+                term.log('\nAuto-fix changed platformio.ini:\n' + finalIni, 'warn');
+                if (success && confirm('Auto-fix added libraries and the build passed. Use this platformio.ini from now on?')) {
+                    customIni = finalIni; saveNow(); refresh();
                 }
             }
         } else {
-            term.log(`No log was published for this run. See https://github.com/${user}/${repo}/actions/runs/${runId}`, 'warn');
+            term.log(`No log was published for this build. See https://github.com/${user}/${repo}/actions/runs/${runId}`, 'warn');
         }
+        if (!success) throw new Error('Compilation failed. See the log above.');
 
-        if(!compilationSuccess) throw new Error("Compilation failed. See the log above.");
-
-        term.log("\nSuccess! Tap Download Firmware.", 'success');
-        document.getElementById('statusTxt').textContent = "Finished";
-        document.getElementById('statusDot').style.backgroundColor = "var(--success)";
-        if (fresh) lastBuildId = requestId.replace(/[^A-Za-z0-9-]/g, '');
-        document.getElementById('btnDownloadBundle').disabled = !fresh;
-
-    } catch(e) {
-        term.log(`\nPipeline Halted: ${e.message}`, 'error');
-        document.getElementById('statusTxt').textContent = "Build Failed";
-        document.getElementById('statusDot').style.backgroundColor = "var(--error)";
+        term.log('\nSuccess! Tap Download Firmware.', 'success');
+        setStatus('Finished', 'success');
+        if (fresh) lastBuildId = buildId.replace(/[^A-Za-z0-9-]/g, '');
+        $('btnDownloadBundle').disabled = !fresh;
+        setState('done');
+    } catch (e) {
+        term.log(`\nStopped: ${e.message}`, 'error');
+        setStatus('Failed', 'error');
+        setState('failed');
     } finally {
-        document.getElementById('btnCompile').disabled = false;
+        running = false;
     }
 }
+const codeStatsText = () => $('codeStats').textContent;
 
 async function downloadFirmware() {
-    const user = document.getElementById('ghUser').value.trim();
-    const repo = document.getElementById('ghRepo').value.trim();
-    const pat = document.getElementById('ghPat').value.trim();
-    const base = `https://api.github.com/repos/${user}/${repo}/contents`;
-    const get = (url, accept) => fetch(url, { headers: { Authorization: `Bearer ${pat}`, Accept: accept }, cache: 'no-store' });
+    const api = makeApi($('ghUser').value.trim(), $('ghRepo').value.trim(), $('ghPat').value.trim());
     try {
         if (!lastBuildId) throw new Error('Compile first.');
-        const list = await get(`${base}?ref=build-output&t=${Date.now()}`, 'application/vnd.github+json');
-        if (!list.ok) throw new Error(`Could not read the build-output branch (${list.status}).`);
+        const list = await api.call(`/contents?ref=build-output&t=${Date.now()}`);
+        if (!list.ok) throw new Error(await apiError(list, 'Reading the build-output branch'));
         const file = (await list.json()).find(f => f.name.startsWith(`firmware-${lastBuildId}.`));
         if (!file) throw new Error('No firmware file was published for this build. Check the log above.');
-        const res = await get(`${base}/${encodeURIComponent(file.name)}?ref=build-output`, 'application/vnd.github.raw+json');
-        if (!res.ok) throw new Error(`Download failed (${res.status}).`);
+        const res = await api.call(`/contents/${encodeURIComponent(file.name)}?ref=build-output`, { headers: { Accept: 'application/vnd.github.raw+json' } });
+        if (!res.ok) throw new Error(await apiError(res, 'Downloading the firmware'));
         const link = document.createElement('a');
         link.href = URL.createObjectURL(await res.blob());
         link.download = file.name;                        // different for every build
@@ -441,12 +625,7 @@ async function downloadFirmware() {
     }
 }
 
-// The button used to fetch a ZIP; relabel it for the single firmware file.
-(() => {
-    const button = document.getElementById('btnDownloadBundle');
-    const label = [...button.childNodes].reverse().find(n => n.nodeType === 3 && n.nodeValue.trim());
-    if (label) label.nodeValue = ' Download Firmware';
-})();
-
-document.getElementById('btnCompile').addEventListener('click', runCompilationPipeline);
-document.getElementById('btnDownloadBundle').addEventListener('click', downloadFirmware);
+$('btnCompile').addEventListener('click', runCompilationPipeline);
+$('btnDownloadBundle').addEventListener('click', downloadFirmware);
+setState('idle');
+const ready = initLibraryManager();

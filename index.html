@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Cloud Web IDE Bundle Packager</title>
+    <meta name="theme-color" content="#090a0f">
+    <title>Cloud Compile Sandbox</title>
     <style>
         :root {
             --bg-main: #090a0f;
@@ -142,23 +143,17 @@
             transform: translateX(0%);
         }
 
-        /* --- Code Editor Layout Canvas --- */
-        #codeEditor {
-            flex: 1;
-            width: 100%;
-            height: 100%;
-            border: none;
-            resize: none;
-            background-color: var(--bg-main);
-            color: #a9b1d6;
-            font-family: 'Fira Code', 'Courier New', monospace;
-            font-size: 15px;
-            line-height: 1.6;
-            padding: 20px;
-            outline: none;
-            overflow-y: auto; /* Fixed: Text scrolling happens safely inside the text box only */
-            -webkit-overflow-scrolling: touch; /* Smooth iOS momentum scrolling */
-        }
+        /* --- Code editors: line numbers, counters --- */
+        .editor-box { flex: 1; display: flex; min-height: 0; background: var(--bg-main); }
+        .gutter { flex: none; overflow: hidden; background: #0c0d14; border-right: 1px solid var(--border);
+                  color: var(--text-muted); font: 13px/20px var(--mono); text-align: right; user-select: none; -webkit-user-select: none; }
+        .gutter-inner { font: inherit; padding: 12px 8px 12px 6px; white-space: pre; will-change: transform; }
+        .code-area { flex: 1; min-width: 0; height: 100%; border: none; resize: none; outline: none; background: var(--bg-main);
+                     color: #a9b1d6; font: 13px/20px var(--mono); padding: 12px; white-space: pre; overflow: auto; tab-size: 4;
+                     -webkit-overflow-scrolling: touch; }
+        .stats { flex: none; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 12px;
+                 background: var(--bg-card); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-dim);
+                 font-variant-numeric: tabular-nums; }
 
         /* --- Execution Deck Panel --- */
         .execution-header {
@@ -237,9 +232,9 @@
         .terminal-log {
             flex: 1;
             padding: 16px;
-            font-family: 'Fira Code', 'Courier New', monospace;
-            font-size: 12px;
-            line-height: 1.5;
+            font-family: var(--mono);
+            font-size: 12.5px;
+            line-height: 1.55;
             overflow-y: auto;
             white-space: pre-wrap;
             color: #a9b1d6;
@@ -339,10 +334,10 @@
         .log-warn { color: var(--warning); }
 
         /* --- Tabs, library manager, ini editor --- */
-        :root { --text-dim: #8b93b8; --mono: 'Fira Code', ui-monospace, 'Courier New', monospace; }
+        :root { --text-dim: #8b93b8; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace; }
         .tabs { display: flex; background: var(--bg-card); border-bottom: 1px solid var(--border); flex-shrink: 0; }
         .tab { flex: 1; background: none; border: none; border-bottom: 2px solid transparent; color: var(--text-dim);
-               padding: 12px 4px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+               padding: 14px 4px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
         .tab[aria-selected="true"] { color: var(--text-main); border-bottom-color: var(--accent); }
         .count { background: var(--bg-input); border-radius: 10px; padding: 1px 7px; margin-left: 4px; font-size: 11px; }
         .count.attention { background: var(--warning); color: var(--bg-main); }
@@ -365,11 +360,19 @@
         .btn { background: var(--bg-input); border: 1px solid var(--border); color: var(--text-main); border-radius: 8px;
                padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
         .btn:disabled { opacity: .5; cursor: default; }
-        #iniEditor { flex: 1; width: 100%; border: none; resize: none; outline: none; background: #050609; color: #a9b1d6;
-               font: 13px/1.6 var(--mono); padding: 16px; white-space: pre; }
         .ini-bar { padding: 10px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
         .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 1.4; }
         button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+        /* --- Compile button states --- */
+        .btn-compile { min-width: 116px; min-height: 40px; }
+        .btn-compile:disabled { cursor: progress; box-shadow: none; color: var(--bg-main); }
+        .btn-compile[data-state="committing"], .btn-compile[data-state="triggering"] { background-color: var(--warning); }
+        .btn-compile[data-state="compiling"] { background-color: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+        .btn-compile[data-state="done"] { background-color: var(--success); }
+        .btn-compile[data-state="failed"] { background-color: var(--error); }
+        @keyframes pulse { 50% { opacity: .6; } }
+        .btn { min-height: 36px; }
+        .log-time { color: var(--text-muted); }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
     </style>
 </head>
@@ -397,7 +400,11 @@
             </div>
             <div style="flex:1; position:relative;">
                 <div class="pane active" id="paneCode">
-                    <textarea id="codeEditor" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Source code"></textarea>
+                    <div class="editor-box">
+                        <div class="gutter" id="codeGutter" aria-hidden="true"></div>
+                        <textarea id="codeEditor" class="code-area" wrap="off" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Source code"></textarea>
+                    </div>
+                    <div class="stats"><span id="codeStats">0 lines · 0 characters</span><button class="btn" id="btnClear" type="button">Clear</button></div>
                 </div>
                 <div class="pane" id="paneLibs"><div class="scroll"><div class="column">
                     <div class="row"><span class="section-title">Detected from your code</span><button class="btn" id="btnRescan">Scan again</button></div>
@@ -420,7 +427,11 @@
                 </div></div></div>
                 <div class="pane" id="paneIni">
                     <div class="ini-bar row"><span class="hint" id="iniState"></span><button class="btn" id="btnResetIni" hidden>Reset to automatic</button></div>
-                    <textarea id="iniEditor" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="platformio.ini"></textarea>
+                    <div class="editor-box">
+                        <div class="gutter" id="iniGutter" aria-hidden="true"></div>
+                        <textarea id="iniEditor" class="code-area" wrap="off" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="platformio.ini"></textarea>
+                    </div>
+                    <div class="stats"><span id="iniStats">0 lines · 0 characters</span></div>
                 </div>
             </div>
         </div>
@@ -434,7 +445,7 @@
                 </div>
                 <button class="action-btn" id="btnDownloadBundle" disabled>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="display:inline-block; vertical-align:middle; margin-right:4px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                    Download Build Bundle (.ZIP)
+                    Download Firmware
                 </button>
             </div>
             <div class="terminal-container">
@@ -472,7 +483,9 @@
             <div class="form-group">
                 <label>Fine-Grained PAT</label>
                 <input type="password" id="ghPat" placeholder="github_pat_...">
+                <span class="hint">Needs Actions: Read and write, and Contents: Read and write.</span>
             </div>
+            <div class="hint">Your code is written to <b>job/platformio.ini</b> and <b>job/src/main.cpp</b> on the <b>build</b> branch before each compile.</div>
         </div>
     </nav>
 
