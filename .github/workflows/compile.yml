@@ -1,23 +1,16 @@
 name: Ephemeral Cloud Compiler Container Engine
-run-name: "Compile ${{ inputs.request_id }}"
+run-name: "Compile ${{ inputs.build_id }}"
 
 on:
   workflow_dispatch:
     inputs:
-      code_b64:
-        description: 'C++ source code, Base64 encoded'
+      branch:
+        description: 'Branch that holds the job folder'
         required: true
-      ini_b64:
-        description: 'Complete platformio.ini, Base64 encoded'
-        required: true
-      request_id:
+        default: 'build'
+      build_id:
         description: 'Unique ID the web UI uses to find this run'
-        required: false
-        default: 'manual'
-      auto_fix:
-        description: 'Search for missing libraries and retry'
-        required: false
-        default: 'true'
+        required: true
 
 permissions:
   contents: read
@@ -32,8 +25,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+    # The code to compile: job/platformio.ini and job/src/main.cpp on the build branch.
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.branch }}
+        persist-credentials: false
+
+    # The helper script lives on the branch this workflow runs from (main).
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        path: tools
+        sparse-checkout: |
+          auto_build.py
+          library-map.json
+        sparse-checkout-cone-mode: false
         persist-credentials: false
 
     - uses: actions/setup-python@v5
@@ -43,25 +49,25 @@ jobs:
     - name: Install PlatformIO
       run: pip install -U platformio esptool
 
-    - name: Write project files
+    - name: Check job files
       env:
-        CODE_B64: ${{ inputs.code_b64 }}
-        INI_B64: ${{ inputs.ini_b64 }}
+        BRANCH: ${{ inputs.branch }}
       run: |
-        mkdir -p src
-        printf '%s' "$CODE_B64" | base64 -d > src/main.cpp
-        printf '%s' "$INI_B64" | base64 -d > platformio.ini
-        cat platformio.ini
+        for f in job/platformio.ini job/src/main.cpp; do
+          [ -f "$f" ] || { echo "::error::$f is missing on branch $BRANCH"; exit 1; }
+        done
+        echo "main.cpp: $(wc -l < job/src/main.cpp) lines"
+        cat job/platformio.ini
 
     - name: Compile
-      env:
-        AUTO_FIX: ${{ inputs.auto_fix }}
-      run: python auto_build.py
+      working-directory: job
+      run: python ../tools/auto_build.py
 
     - name: Collect outputs
       if: always()
+      working-directory: job
       env:
-        REQUEST_ID: ${{ inputs.request_id }}
+        REQUEST_ID: ${{ inputs.build_id }}
       run: |
         mkdir -p out
         cp compilation.log platformio.ini out/ 2>/dev/null || true
@@ -77,26 +83,50 @@ jobs:
           note "Ready: firmware-$ID.hex (AVR board, upload with your usual AVR tool)."
         elif [ -f "${BUILD}firmware.bin" ]; then
           BOARD=$(sed -n 's/^[[:space:]]*board[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' platformio.ini | head -n 1)
+          # Optional line in platformio.ini:  custom_output = auto | single | zip
+          MODE=$(sed -n 's/^[[:space:]]*custom_output[[:space:]]*=[[:space:]]*\([A-Za-z]*\).*/\1/p' platformio.ini | head -n 1 | tr 'A-Z' 'a-z')
+          [ -z "$MODE" ] && MODE=auto
           # Find the chip so we know where the bootloader goes.
           CHIP=$(pio boards --json-output "$BOARD" 2>/dev/null | BOARD="$BOARD" python -c "import os,sys,json; print(next((b.get('build',{}).get('mcu','') for b in json.load(sys.stdin) if b.get('id')==os.environ['BOARD']), ''))" 2>/dev/null || true)
           [ -z "$CHIP" ] && [ "$BOARD" = "esp32dev" ] && CHIP=esp32
           case "$CHIP" in
             esp32|esp32s2) BOOT_OFFSET=0x1000 ;;
-            esp32s3|esp32c3|esp32c6) BOOT_OFFSET=0x0 ;;
+            esp32s3|esp32c3|esp32c6|esp32h2) BOOT_OFFSET=0x0 ;;
+            esp32c5) BOOT_OFFSET=0x2000 ;;
             *) BOOT_OFFSET="" ;;
           esac
           BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin -print -quit)
-          if [ -n "$BOOT_OFFSET" ] && [ -f "${BUILD}bootloader.bin" ] && [ -f "${BUILD}partitions.bin" ] && [ -n "$BOOT_APP0" ]; then
+          HAVE_PARTS=no
+          if [ -f "${BUILD}bootloader.bin" ] && [ -f "${BUILD}partitions.bin" ] && [ -n "$BOOT_APP0" ]; then HAVE_PARTS=yes; fi
+          note "Board: ${BOARD:-unknown}, chip: ${CHIP:-unknown}, output mode: $MODE"
+
+          DONE=no
+          if [ "$MODE" != "zip" ] && [ -n "$BOOT_OFFSET" ] && [ "$HAVE_PARTS" = yes ]; then
             if python -m esptool --chip "$CHIP" merge_bin -o "out/firmware-$ID.bin" \
                  "$BOOT_OFFSET" "${BUILD}bootloader.bin" 0x8000 "${BUILD}partitions.bin" \
                  0xe000 "$BOOT_APP0" 0x10000 "${BUILD}firmware.bin"; then
-              note "Ready: firmware-$ID.bin ($CHIP). One file: flash it at address 0x0."
+              note "Ready: firmware-$ID.bin. One file: flash it at address 0x0."
+              DONE=yes
             else
-              note "Could not merge the files into one firmware."
+              note "Could not merge into one file. Falling back to a ZIP."
             fi
-          else
-            cp "${BUILD}firmware.bin" "out/firmware-$ID.bin"
-            note "Chip '$CHIP' is not supported for merging. firmware-$ID.bin is the app only: flash it at 0x10000 on a board that already has a bootloader."
+          elif [ "$MODE" = "single" ]; then
+            note "custom_output = single is not possible for chip '${CHIP:-unknown}'. Falling back to a ZIP."
+          fi
+
+          if [ "$DONE" = no ]; then
+            mkdir bundle
+            cp "${BUILD}firmware.bin" bundle/
+            : > bundle/flash_offsets.txt
+            if [ "$HAVE_PARTS" = yes ]; then
+              cp "${BUILD}bootloader.bin" "${BUILD}partitions.bin" bundle/
+              cp "$BOOT_APP0" bundle/boot_app0.bin
+              printf '%s\n' "${BOOT_OFFSET:-ask-for-your-chip}  bootloader.bin" "0x8000  partitions.bin" "0xe000  boot_app0.bin" "0x10000 firmware.bin" > bundle/flash_offsets.txt
+            else
+              printf '%s\n' "0x10000 firmware.bin (app only: this build had no bootloader or partition files)" > bundle/flash_offsets.txt
+            fi
+            (cd bundle && python -m zipfile -c "../out/firmware-$ID.zip" *)
+            note "Ready: firmware-$ID.zip. It contains every file and flash_offsets.txt listing where each one goes."
           fi
         else
           note "No firmware file was produced."
@@ -106,7 +136,7 @@ jobs:
       if: always()
       with:
         name: build-output
-        path: out/
+        path: job/out/
 
   # Only this job can write to the repo, and it never runs third-party library code.
   publish:
