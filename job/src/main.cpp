@@ -98,6 +98,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <mdns.h>
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <NimBLEDevice.h>
@@ -1486,35 +1487,34 @@ static const char* joinReason(JoinResult r) {
   }
 }
 
-// The ESP32 mDNS library has overloads for char*, const char* and String, so a
-// mix of literals and char arrays is ambiguous. Everything goes through
-// this helper so every argument is exactly const char*.
-static void mdnsAddTxt(const char* key, const char* value) {
-  const char* svc = "ledengine";
-  const char* proto = "tcp";
-  MDNS.addServiceTxt(svc, proto, key, value);
+// mDNS: the Arduino ESPmDNS wrapper crashed in addServiceTxt ("free() target pointer is
+// outside heap areas"), so services and TXT records go straight to the ESP-IDF mDNS API.
+// The IDF copies every string, so literals and stack buffers are safe to pass.
+static void mdnsServices() {
+  char leds[12], proto[12];
+  snprintf(leds, sizeof(leds), "%d", appStatus().layout.count);
+  snprintf(proto, sizeof(proto), "%d", PROTO_VERSION);
+  mdns_txt_item_t txt[6];
+  txt[0].key = "id";     txt[0].value = devId;
+  txt[1].key = "fw";     txt[1].value = FW_VERSION;
+  txt[2].key = "model";  txt[2].value = LED_MODEL;
+  txt[3].key = "leds";   txt[3].value = leds;
+  txt[4].key = "proto";  txt[4].value = proto;
+  txt[5].key = "paired"; txt[5].value = isPaired() ? "1" : "0";
+  mdns_service_remove("_ledengine", "_tcp");   // replace, so changed records are re-announced
+  mdns_service_remove("_http", "_tcp");
+  mdns_service_add(nullptr, "_ledengine", "_tcp", HTTP_PORT, txt, 6);
+  mdns_service_add(nullptr, "_http", "_tcp", HTTP_PORT, nullptr, 0);
 }
 
-static void mdnsTxt() {
-  char buf[12];
-  mdnsAddTxt("id", devId);
-  mdnsAddTxt("fw", FW_VERSION);
-  mdnsAddTxt("model", LED_MODEL);
-  snprintf(buf, sizeof(buf), "%d", appStatus().layout.count);
-  mdnsAddTxt("leds", buf);
-  snprintf(buf, sizeof(buf), "%d", PROTO_VERSION);
-  mdnsAddTxt("proto", buf);
-  mdnsAddTxt("paired", isPaired() ? "1" : "0");
-}
+static void mdnsTxt() { mdnsServices(); }
 
 // Starts (or restarts) mDNS: led-engine-xxxx.local, _ledengine._tcp and _http._tcp.
 static void mdnsStart() {
   if (mdnsUp) MDNS.end();
   mdnsUp = MDNS.begin(mdnsHost);
   if (!mdnsUp) return;
-  MDNS.addService("ledengine", "tcp", HTTP_PORT);
-  mdnsTxt();
-  MDNS.addService("http", "tcp", HTTP_PORT);
+  mdnsServices();
 }
 
 // =============================================================================
@@ -1807,6 +1807,7 @@ static void doJoin(const char* ssid, const char* pass, const uint8_t* K) {
   statusBase = 2;                              // yellow
   bleEvt("joining");
   JoinResult r = wifiTry(ssid, pass, JOIN_TIMEOUT_MS);
+  Serial.printf("Wi-Fi join result %d\n", (int)r);
   if (r != J_OK) {
     WiFi.disconnect();
     statusBase = 1;
@@ -1869,7 +1870,9 @@ static void doJoin(const char* ssid, const char* pass, const uint8_t* K) {
   prefPutIfChanged("pass", staPass);
   prefPutIfChanged("key", String(deviceKey));
   statusFlash(1, 1);                           // green
+  Serial.println("Wi-Fi saved, starting mDNS");
   mdnsStart();
+  Serial.println("mDNS started, leaving setup mode");
   delay(100);
   joinBusy = false;
   stopSetup();
