@@ -1486,16 +1486,25 @@ static const char* joinReason(JoinResult r) {
   }
 }
 
+// The ESP32 mDNS library has overloads for char*, const char* and String, so a
+// mix of literals and char arrays is ambiguous. Everything goes through
+// this helper so every argument is exactly const char*.
+static void mdnsAddTxt(const char* key, const char* value) {
+  const char* svc = "ledengine";
+  const char* proto = "tcp";
+  MDNS.addServiceTxt(svc, proto, key, value);
+}
+
 static void mdnsTxt() {
   char buf[12];
-  MDNS.addServiceTxt("ledengine", "tcp", "id", devId);
-  MDNS.addServiceTxt("ledengine", "tcp", "fw", FW_VERSION);
-  MDNS.addServiceTxt("ledengine", "tcp", "model", LED_MODEL);
+  mdnsAddTxt("id", devId);
+  mdnsAddTxt("fw", FW_VERSION);
+  mdnsAddTxt("model", LED_MODEL);
   snprintf(buf, sizeof(buf), "%d", appStatus().layout.count);
-  MDNS.addServiceTxt("ledengine", "tcp", "leds", buf);
+  mdnsAddTxt("leds", buf);
   snprintf(buf, sizeof(buf), "%d", PROTO_VERSION);
-  MDNS.addServiceTxt("ledengine", "tcp", "proto", buf);
-  MDNS.addServiceTxt("ledengine", "tcp", "paired", isPaired() ? "1" : "0");
+  mdnsAddTxt("proto", buf);
+  mdnsAddTxt("paired", isPaired() ? "1" : "0");
 }
 
 // Starts (or restarts) mDNS: led-engine-xxxx.local, _ledengine._tcp and _http._tcp.
@@ -1668,7 +1677,7 @@ static void bleStart() {
   cmd->setCallbacks(&cmdCb);
   evtChar = svc->createCharacteristic(BLE_EVT_UUID, NIMBLE_PROPERTY::NOTIFY);
   evtChar->setCallbacks(&evtCb);
-  svc->start();
+  bleServer->start();   // NimBLE 2.x: services start with the server
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setName(bleName);
   adv->addServiceUUID(BLE_SERVICE_UUID);
