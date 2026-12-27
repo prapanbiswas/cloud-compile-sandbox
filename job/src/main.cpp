@@ -832,7 +832,10 @@ bool parseLayer(JsonVariantConst j, Layer& l, char* err, size_t errLen) {
   }
 
   JsonVariantConst pal = j["palette"];
-  if (!pal.isNull()) {
+  // The app writes every default, so an expr layer arrives with "palette": [].
+  bool noPalette = pal.isNull() || (l.type == LayerType::Expr && pal.is<JsonArrayConst>() &&
+                                    pal.as<JsonArrayConst>().size() == 0);
+  if (!noPalette) {
     JsonArrayConst a = pal.as<JsonArrayConst>();
     if (a.size() < 1 || a.size() > MAX_PALETTE) return fail(err, errLen, "palette needs 1 to 8 colors");
     for (JsonVariantConst c : a)
