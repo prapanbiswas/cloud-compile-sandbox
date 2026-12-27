@@ -1835,12 +1835,12 @@ static void doJoin(const char* ssid, const char* pass, const uint8_t* K) {
     return;
   }
 
-  uint8_t keyRaw[16], iv[12], ct[32], tag[16];
-  char newKey[33], ivHex[25], ctHex[65], tagHex[33];
+  uint8_t keyRaw[16], iv[12], ct[16], tag[16];
+  char newKey[33], ivHex[25], ctHex[33], tagHex[33];
   randomBytes(keyRaw, sizeof(keyRaw));
   hexEncode(keyRaw, sizeof(keyRaw), newKey);
   randomBytes(iv, sizeof(iv));
-  if (!gcmEncrypt(K, iv, (const uint8_t*)newKey, 32, ct, tag)) {
+  if (!gcmEncrypt(K, iv, keyRaw, sizeof(keyRaw), ct, tag)) {
     WiFi.disconnect();
     JsonDocument doc;
     doc["evt"] = "join_failed";
