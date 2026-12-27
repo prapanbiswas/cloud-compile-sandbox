@@ -2038,7 +2038,6 @@ static void setupTick() {
 static WebServer server(HTTP_PORT);
 static char body[MAX_BODY_BYTES + 1];
 static size_t bodyLen = 0;
-static bool tooLarge = false, gotRaw = false;
 
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>LED Engine</title>
@@ -2084,38 +2083,18 @@ static bool authorized() {
 
 static bool requireKey() {
   if (authorized()) return true;
-  gotRaw = false;
   sendError(401, "unauthorized");
   return false;
 }
 
-// Streams a POST body into a fixed buffer so large bodies never reach the heap.
-static void collectBody() {
-  if (server.header("Content-Type").startsWith("multipart/")) return;
-  HTTPRaw& raw = server.raw();
-  if (raw.status == RAW_START) {
-    bodyLen = 0;
-    tooLarge = false;
-    gotRaw = true;
-  } else if (raw.status == RAW_WRITE) {
-    if (bodyLen + raw.currentSize > MAX_BODY_BYTES) tooLarge = true;
-    else {
-      memcpy(body + bodyLen, raw.buf, raw.currentSize);
-      bodyLen += raw.currentSize;
-    }
-  }
-}
-
 // Leaves the request body in body/bodyLen, or replies with an error.
 static bool takeBody() {
-  bool raw = gotRaw;
-  gotRaw = false;
-  if (!raw) {
-    const String plain = server.arg("plain");
-    tooLarge = plain.length() > MAX_BODY_BYTES;
-    bodyLen = tooLarge ? 0 : plain.length();
-    memcpy(body, plain.c_str(), bodyLen);
-  }
+  // The library's normal body reading is used on purpose. Its raw mode (core 2.0.17) always
+  // waits for a full 1436-byte block, so every small POST stalled until the client gave up.
+  const String plain = server.arg("plain");
+  bool tooLarge = plain.length() > MAX_BODY_BYTES;
+  bodyLen = tooLarge ? 0 : plain.length();
+  memcpy(body, plain.c_str(), bodyLen);
   if (tooLarge) {
     sendError(413, "body larger than 8 KB");
     return false;
@@ -2240,11 +2219,11 @@ static void apiBegin() {
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", PAGE); });
   server.on("/api/info", HTTP_GET, getInfo);
   server.on("/api/layout", HTTP_GET, getLayout);
-  server.on("/api/layout", HTTP_POST, postLayout, collectBody);
+  server.on("/api/layout", HTTP_POST, postLayout);
   server.on("/api/effect", HTTP_GET, getEffect);
-  server.on("/api/effect", HTTP_POST, postEffect, collectBody);
-  server.on("/api/power", HTTP_POST, postPower, collectBody);
-  server.on("/api/color", HTTP_POST, postColor, collectBody);
+  server.on("/api/effect", HTTP_POST, postEffect);
+  server.on("/api/power", HTTP_POST, postPower);
+  server.on("/api/color", HTTP_POST, postColor);
   server.on("/api/wifi/reset", HTTP_POST, postWifiReset);
   server.onNotFound([]() { sendError(404, "not found"); });
   server.begin();
