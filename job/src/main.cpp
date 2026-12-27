@@ -1667,36 +1667,44 @@ static void bleSendHello() {
   helloSent = bleSendDoc(doc);
 }
 
+// The NimBLE stack is created once and kept loaded. NimBLEDevice::deinit(true) crashed
+// ("free() target pointer is outside heap areas") when called right after a join, so
+// leaving setup mode only stops advertising and drops the phone. Entering setup mode
+// again just restarts advertising.
+static bool bleReady = false;
+
 static void bleStart() {
-  NimBLEDevice::init(bleName);
-  NimBLEDevice::setMTU(BLE_MTU);
-  bleServer = NimBLEDevice::createServer();
-  bleServer->setCallbacks(&serverCb);
-  NimBLEService* svc = bleServer->createService(BLE_SERVICE_UUID);
-  NimBLECharacteristic* cmd = svc->createCharacteristic(BLE_CMD_UUID, NIMBLE_PROPERTY::WRITE);
-  cmd->setCallbacks(&cmdCb);
-  evtChar = svc->createCharacteristic(BLE_EVT_UUID, NIMBLE_PROPERTY::NOTIFY);
-  evtChar->setCallbacks(&evtCb);
-  bleServer->start();   // NimBLE 2.x: services start with the server
-  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setName(bleName);
-  adv->addServiceUUID(BLE_SERVICE_UUID);
-  adv->enableScanResponse(true);
-  adv->start();
-  bleUp = true;
+  if (!bleReady) {
+    NimBLEDevice::init(bleName);
+    NimBLEDevice::setMTU(BLE_MTU);
+    bleServer = NimBLEDevice::createServer();
+    bleServer->setCallbacks(&serverCb);
+    NimBLEService* svc = bleServer->createService(BLE_SERVICE_UUID);
+    NimBLECharacteristic* cmd = svc->createCharacteristic(BLE_CMD_UUID, NIMBLE_PROPERTY::WRITE);
+    cmd->setCallbacks(&cmdCb);
+    evtChar = svc->createCharacteristic(BLE_EVT_UUID, NIMBLE_PROPERTY::NOTIFY);
+    evtChar->setCallbacks(&evtCb);
+    bleServer->start();   // NimBLE 2.x: services start with the server
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->setName(bleName);
+    adv->addServiceUUID(BLE_SERVICE_UUID);
+    adv->enableScanResponse(true);
+    bleReady = true;
+  }
   clientUp = false;
   evConn = evDisc = evSub = false;
   bleResetPairing();
+  NimBLEDevice::getAdvertising()->start();
+  bleUp = true;
 }
 
 static void bleStop() {
   if (!bleUp) return;
-  bleUp = false;
+  bleUp = false;                               // bleTick() now ignores events
+  NimBLEDevice::getAdvertising()->stop();
+  if (clientUp && bleServer) bleServer->disconnect(connHandle);
   clientUp = false;
-  NimBLEDevice::deinit(true);                  // frees the Bluetooth memory
-  bleServer = nullptr;
-  evtChar = nullptr;
-  Serial.printf("Bluetooth off, free heap %u\n", (unsigned)ESP.getFreeHeap());
+  Serial.printf("Bluetooth setup off, free heap %u\n", (unsigned)ESP.getFreeHeap());
 }
 
 static void stopSetup() {
@@ -2366,6 +2374,8 @@ static void begin() {
     statusBase = 2;
     JoinResult r = wifiTry(staSsid.c_str(), staPass.c_str(), STA_CONNECT_TIMEOUT_MS);
     statusBase = 0;
+    Serial.printf("Saved Wi-Fi connect result %d, last disconnect reason %u\n", (int)r,
+                  (unsigned)lastDiscReason);
     if (r == J_OK) {
       mdnsStart();
       Serial.printf("Connected, http://%s.local, free heap %u\n", mdnsHost, (unsigned)ESP.getFreeHeap());
